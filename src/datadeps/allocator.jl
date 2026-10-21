@@ -160,12 +160,20 @@ budget. Returns `true` if a spill was performed, `false` if the data was already
 on disk. The data is reloaded transparently (and re-accounted) on the next
 `poolget`/`poolpin`.
 
-It is an error to spill a pinned ref; callers must `poolunpin` first.
+It is an error to spill a pinned ref; callers must `poolunpin` first. A caller
+for whom a pinned ref is a routine busy condition rather than a bug (eviction
+racing a running task's argument pins) passes `skip_pinned=true` to get `false`
+back instead. N.B. That is not merely a convenience: this wrapper runs on the
+*owning* worker, so a throw from a remote ref comes back wrapped in a
+`RemoteException` and no `isa ConcurrencyViolationError` guard at the call site
+can match it. Declining in-band keeps a plain `Bool` crossing the wire.
 """
-function datadeps_spill!(dev::DatadepsDevice, state::MemPool.RefState, ref_id::Int)
+function datadeps_spill!(dev::DatadepsDevice, state::MemPool.RefState, ref_id::Int;
+                         skip_pinned::Bool=false)
     sstate = MemPool.storage_read(state)
     sstate.data === nothing && return false
     if ref_ispinned(state)
+        skip_pinned && return false
         throw(ConcurrencyViolationError("Cannot spill pinned DRef $ref_id; call `poolunpin` first"))
     end
     arr = something(sstate.data)
@@ -182,17 +190,21 @@ function datadeps_spill!(dev::DatadepsDevice, state::MemPool.RefState, ref_id::I
 end
 
 # Convenience wrappers operating on a `DRef` (run on the owning worker).
-function datadeps_spill!(ref::DRef)
+# N.B. The remote hop goes through a named function rather than a closure over
+# `skip_pinned`, so nothing per-call is serialized beyond the two arguments.
+_datadeps_spill_remote(ref::DRef, skip_pinned::Bool) =
+    datadeps_spill!(ref; skip_pinned)
+function datadeps_spill!(ref::DRef; skip_pinned::Bool=false)
     if ref.owner != myid()
-        return remotecall_fetch(datadeps_spill!, ref.owner, ref)
+        return remotecall_fetch(_datadeps_spill_remote, ref.owner, ref, skip_pinned)
     end
     state = MemPool.with_lock(()->MemPool.datastore[ref.id], MemPool.datastore_lock)
     dev = MemPool.storage_read(state).root
     dev isa DatadepsDevice || return false
-    return datadeps_spill!(dev, state, ref.id)
+    return datadeps_spill!(dev, state, ref.id; skip_pinned)
 end
-datadeps_spill!(c::Chunk) =
-    c.handle isa DRef ? datadeps_spill!(c.handle) : false
+datadeps_spill!(c::Chunk; skip_pinned::Bool=false) =
+    c.handle isa DRef ? datadeps_spill!(c.handle; skip_pinned) : false
 
 # --- Pin lifecycle + freeing for Datadeps slots/originals -------------------
 #
