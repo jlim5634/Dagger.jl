@@ -334,9 +334,11 @@ end
 # synchronously during planning. Because the slot is managed by a
 # `DatadepsDevice` (not `SimpleRecencyAllocator`), Datadeps decides exactly when
 # this happens, so nothing relocates a live buffer behind the aliasing oracle.
+# `skip_pinned`: a ref pinned by a concurrently-running `do_task` is a transient
+# busy condition for eviction, not the caller error the docstring describes, so
+# we take `false` and leave the slot resident rather than raising.
 function spill_chunk_to_disk!(chunk)
-    datadeps_spill!(chunk)
-    return
+    return datadeps_spill!(chunk; skip_pinned=true)
 end
 
 # Reload a spilled slot by `poolpin`ning it: MemPool swaps the data back into a
@@ -550,7 +552,22 @@ function _evict_resident!(tracker::DatadepsMemoryTracker, state::DataDepsState,
         # Release the lifecycle pin, then swap the buffer to disk via MemPool.
         # The slot's `DRef` stays alive (spilled); it is reloaded on next use.
         datadeps_unpin!(chunk)
-        spill_chunk_to_disk!(chunk)
+        # Two ways a spill can decline, and neither used to be visible here:
+        #
+        #  * The ref is not on a `DatadepsDevice`. The return value was dropped
+        #    and the slot booked as spilled anyway, so `live` fell by `sz` while
+        #    not one byte was freed -- the budget looked satisfied while the
+        #    real peak stayed at the full working set.
+        #  * The ref is pinned. `do_task` pins a task's arguments for as long as
+        #    it runs, so dropping our lifecycle pin above does not make the ref
+        #    unpinned (see `skip_pinned` in `spill_chunk_to_disk!`).
+        #
+        # Either way the buffer is still resident: report no reclaim and restore
+        # the pin we just dropped, leaving the slot protected and accounted.
+        if !spill_chunk_to_disk!(chunk)
+            datadeps_pin!(chunk)
+            return UInt64(0)
+        end
         tracker.spilled_data[(space, key)] = SpilledSlot(chunk, sz)
         tracker.spilled_bytes[] += sz
     else
