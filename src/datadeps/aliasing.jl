@@ -1604,11 +1604,21 @@ end
 # over it would serialize the payload).
 function remotecall_endpoint_alloc(accel::DistributedAcceleration, to_proc, to_space, ::Type{T}, header) where T
     wid = root_worker_id(to_proc)
+    # Route CPU slots through the Datadeps allocator, exactly as the transfer
+    # leaf below does. A slot conjured here is just as much ours as one we copy
+    # into, but it used to be handed to `tochunk` with no device, so MemPool put
+    # it on the default `CPURAMDevice` -- and `datadeps_spill!` refuses anything
+    # that is not on a `DatadepsDevice`. Every slot taking this (common) path was
+    # therefore permanently unspillable, which is why a region's peak stayed at
+    # the full working-set size no matter how tight the budget was.
+    # The device is per-worker, so it has to be resolved where the slot is made.
     if wid == myid()
-        return tochunk(alloc_uninit(to_space, T, header), to_proc, to_space)
+        return tochunk(alloc_uninit(to_space, T, header), to_proc, to_space;
+                       device = to_space isa CPURAMMemorySpace ? datadeps_disk_device() : nothing)
     end
     return remotecall_fetch(wid, to_proc, to_space, T, header) do to_proc, to_space, T, header
-        return tochunk(alloc_uninit(to_space, T, header), to_proc, to_space)
+        return tochunk(alloc_uninit(to_space, T, header), to_proc, to_space;
+                       device = to_space isa CPURAMMemorySpace ? datadeps_disk_device() : nothing)
     end
 end
 
