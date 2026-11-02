@@ -1611,8 +1611,12 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
 
     # Disable mid-region reclaim before the epilogue (write-back copies, final
     # frees), matching flat `distribute_tasks!`: source slots for those copies
-    # must not be reclaimed out from under them.
-    tracker !== nothing && (tracker.active[] = false)
+    # must not be reclaimed out from under them. Hand the epilogue our final
+    # `write_num` on the way out, since the return value carries only states.
+    if tracker !== nothing
+        tracker.active[] = false
+        tracker.final_write_num[] = write_num
+    end
 
     return DataDepsState[shared_state]
 end
@@ -1911,6 +1915,31 @@ _hierarchical_chunk_sort_key(chunk) = ("", _identity_hash(chunk))
 function _hierarchical_copy_from_and_free!(partition_states::Vector{DataDepsState}, n_partitions::Int,
                                            registry::Union{SharedChunkRegistry,Nothing};
                                            tracker::Union{DatadepsMemoryTracker,Nothing}=nothing)
+    # 0. Write back any *spilled written* tiles incrementally (reload -> copy to
+    #    origin -> free, one at a time), so the write-back below does not reload
+    #    the whole written footprint at once. After this, these tiles' owners are
+    #    their origins and the loops below treat them as up-to-date.
+    #
+    #    N.B. This must happen here *as well as* in flat `distribute_tasks!`, not
+    #    only there. The memory-aware tracker is the only thing that spills, and
+    #    enabling it *forces* this (sequential, shared-state) path -- see
+    #    limitation 6 at the top of this file. So the flat path's call site is
+    #    unreachable for every region that can actually spill, and a written tile
+    #    still on disk at region end was never copied back: its disk image, which
+    #    holds the accumulated result, was simply deleted by the cleanup below.
+    #    Observed as tiles returning their *initial* value (exactly zeros for an
+    #    accumulating GEMM), never a partial sum, for whichever tiles happened to
+    #    still be spilled when the region ended.
+    #
+    #    `tracker` is non-`nothing` only on the shared-state path, where
+    #    `partition_states` is the single shared state (see the caller), and
+    #    `schedule_partitions_sequential!` leaves its final `write_num` on the
+    #    tracker for us.
+    if tracker !== nothing && !isempty(tracker.spilled_data)
+        drain_spilled_writebacks!(partition_states[1], tracker,
+                                  tracker.final_write_num[] + 1)
+    end
+
     # 1. Shared chunks: DEAD -- `registry` is always `nothing` here (see the
     #    "Cross-partition chunk ownership" note above). Kept alongside the rest
     #    of that machinery.
@@ -2028,4 +2057,10 @@ function _hierarchical_copy_from_and_free!(partition_states::Vector{DataDepsStat
             end
         end
     end
+
+    # 4. Remove any spill temp files left on disk. Written copies were reloaded
+    #    and written back in step 0, so anything still here is a read-only copy
+    #    that was never used again. Pairs with the step-0 drain: dropping this
+    #    leaks a temp file per unused spilled slot for the life of the process.
+    tracker !== nothing && cleanup_spilled_files!(tracker)
 end
