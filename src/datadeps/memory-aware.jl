@@ -203,6 +203,13 @@ mutable struct DatadepsMemoryTracker
     # Whether mid-region reclaim is permitted (false outside the main loop, so
     # region-end source slots for write-back copies are never reclaimed).
     active::Base.RefValue{Bool}
+    # The region's `write_num` after the last task was planned. The epilogue's
+    # spill write-back (`drain_spilled_writebacks!`) needs a value past every
+    # real write, and the hierarchical scheduler otherwise discards its counter.
+    # N.B. Do not reconstruct this by scanning `arg_history`: the region-end
+    # free pass records sentinel write_nums near `typemax(Int)`, and a max over
+    # the history picks those up (they overflow the UInt32 task tag downstream).
+    final_write_num::Base.RefValue{Int}
 end
 
 function DatadepsMemoryTracker(cfg::MemoryAwareConfig,
@@ -226,7 +233,8 @@ function DatadepsMemoryTracker(cfg::MemoryAwareConfig,
                                  Dict{Tuple{MemorySpace,UInt64},SpilledSlot}(),
                                  Base.RefValue{UInt64}(UInt64(0)),
                                  Base.RefValue{Int}(0),
-                                 Base.RefValue{Bool}(false))
+                                 Base.RefValue{Bool}(false),
+                                 Base.RefValue{Int}(0))
 end
 
 # Next task index (>= `idx`) that uses `key`, or `nothing` if `key` is dead from
@@ -460,6 +468,15 @@ end
 #     copy-from-owner, or the region-end write-back. Resetting to origin here
 #     would silently drop the computed result.
 function retract_slot!(state::DataDepsState, space::MemorySpace, chunk, ainfos; dirty::Bool=false)
+    # N.B. `dirty` describes the slot being evicted, but the loop below walks
+    # `ainfo_arg` and can reach wrappers belonging to *other* arguments, whose
+    # originals have their own write status. Applying one flag to all of them
+    # resets a written neighbour's owner to its origin -- claiming the origin
+    # holds the current value while the only copy of the result is the slot --
+    # so the region-end write-back elides and the user's data keeps its
+    # pre-region contents. Evicting a *clean* read-only tile silently destroyed
+    # a *written* one this way. Decide per original instead.
+    tracker = state.mem_tracker[]
     for a in ainfos
         for slot_arg_w in get(state.ainfo_arg, a, ())
             delete!(state.arg_owner, slot_arg_w)
@@ -470,7 +487,16 @@ function retract_slot!(state::DataDepsState, space::MemorySpace, chunk, ainfos; 
             orig_w = ArgumentWrapper(orig, slot_arg_w.dep_mod)
             hist = get(state.arg_history, orig_w, nothing)
             hist !== nothing && filter!(e -> e.ainfo != a, hist)
-            if !dirty && haskey(state.arg_origin, orig)
+            # The tracker's `written` set is the authority on whether *this*
+            # original carries a result. Fall back to the caller's flag only
+            # when there is no tracker (nothing spills without one, so this is
+            # the evicted slot's own status by construction). Note we must not
+            # simply OR the two: treating a genuinely clean slot as dirty
+            # leaves its owner pointing at a slot the free pass then releases,
+            # and the write-back would copy from freed memory.
+            orig_dirty = tracker === nothing ? dirty :
+                get(tracker.orig_key, orig, objectid(orig)) in tracker.written
+            if !orig_dirty && haskey(state.arg_origin, orig)
                 state.arg_owner[orig_w] = state.arg_origin[orig]
             end
             haskey(state.remote_arg_w, orig_w) && delete!(state.remote_arg_w[orig_w], space)
