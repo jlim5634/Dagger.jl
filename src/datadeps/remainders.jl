@@ -545,6 +545,33 @@ function enqueue_copy_from!(state::DataDepsState, dest_space::MemorySpace, arg_w
 end
 
 # Main copy function for RemainderAliasing
+# A `RemainderAliasing`'s spans may carry *synthetic* addresses rather than real
+# pointers. When a Chunk's DRef is swap-managed, `_maybe_synthetic_aliasing`
+# rebases its aliasing onto a stable per-DRef synthetic range (`1<<60` and up)
+# so the overlap oracle keeps working while MemPool relocates the buffer between
+# RAM and disk. Those addresses are exactly right for overlap analysis and
+# meaningless as pointers, so every path that actually *copies* bytes has to
+# translate them back onto the live buffer first.
+#
+# Getting this wrong is not subtle once seen: the span-copy helpers compute
+# `elem_off = (span_ptr - real_base) / elsize`, so a synthetic span yields an
+# offset near `2^60/elsize` and dies in `_ptr_to_elem_off`'s `UInt32` conversion
+# (`InexactError: trunc(UInt32, 144100166865261560)` for `Float64`). It only
+# fires once the allocator actually swaps, which is why plain runs are fine and
+# any run with the SRA allocator enabled -- i.e. exactly the out-of-core case
+# this is all for -- fails.
+#
+# Returns the shift to add to each of `c`'s spans to land on `raw`'s live
+# buffer, or 0 when `c` is not swap-managed (real pointers already).
+function _synthetic_span_shift(c::Chunk, raw)
+    (c.handle isa DRef && _swap_managed(c.handle)) || return UInt(0)
+    base = UInt(pointer(reshape(storage_array(raw), :)))
+    # Unsigned wraparound is intended: the shift is added back modulo 2^64.
+    return base - _synthetic_base(c.handle)
+end
+_shift_span(span::LocalMemorySpan, shift::UInt) =
+    shift == 0 ? span : LocalMemorySpan(span.ptr + shift, span.len)
+
 function move!(dep_mod::RemainderAliasing{S}, to_space::MemorySpace, from_space::MemorySpace, to::Chunk, from::Chunk) where S
     # Same-worker device-to-device: copy spans directly with one KA launch
     if root_worker_id(from_space) == myid() && root_worker_id(to_space) == myid() &&
@@ -553,7 +580,11 @@ function move!(dep_mod::RemainderAliasing{S}, to_space::MemorySpace, from_space:
         to_s = storage_array(unwrap(to))
         with_context!(from_space)
         with_context!(to_space)
-        multi_span_copy!(to_s, from_s, dep_mod.spans)
+        from_shift = _synthetic_span_shift(from, from_s)
+        to_shift = _synthetic_span_shift(to, to_s)
+        multi_span_copy!(to_s, from_s,
+                         [(_shift_span(p[1], from_shift), _shift_span(p[2], to_shift))
+                          for p in dep_mod.spans])
         return
     end
     # N.B. Whole-object containers (e.g. `DSparseArray`) never reach here: their
@@ -578,7 +609,9 @@ function move!(dep_mod::RemainderAliasing{S}, to_space::MemorySpace, from_space:
         GC.@preserve copies from_raw begin
             # Lazily view the source (first) span of each pair — avoid
             # materializing a whole second span vector for large span sets
-            multi_span_gather!(copies, from_raw, Iterators.map(first, dep_mod.spans))
+            from_shift = _synthetic_span_shift(from, from_raw)
+            multi_span_gather!(copies, from_raw,
+                               Iterators.map(p -> _shift_span(first(p), from_shift), dep_mod.spans))
         end
         return copies
     end
@@ -591,7 +624,9 @@ function move!(dep_mod::RemainderAliasing{S}, to_space::MemorySpace, from_space:
     # `to_raw` on the scatter side.
     GC.@preserve copies to_raw begin
         # Lazily view the dest (last) span of each pair (see gather above)
-        multi_span_scatter!(to_raw, copies, Iterators.map(last, dep_mod.spans))
+        to_shift = _synthetic_span_shift(to, to_raw)
+        multi_span_scatter!(to_raw, copies,
+                            Iterators.map(p -> _shift_span(last(p), to_shift), dep_mod.spans))
     end
 
     # Ensure that the data is visible
