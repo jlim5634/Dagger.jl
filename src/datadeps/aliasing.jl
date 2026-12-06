@@ -764,6 +764,15 @@ mutable struct DataDepsState
     # and unpinned at region end. Keyed by the original `Chunk` (object identity).
     pinned_originals::IdDict{Any,Nothing}
 
+    # Stable ("original") base address per (space, argument), recorded the first
+    # time that argument's buffer is seen in that space and never updated.
+    # Remainder analysis is expressed relative to these rather than against live
+    # pointers: a slot that is spilled, freed and reallocated keeps the identity
+    # it had at its first appearance, so the N sub-spans of a `ManyMemorySpan`
+    # stay true mirrors of one region (which `spans_overlap` and `span_diff`
+    # both assume). Live pointers are restored at the point of use.
+    stable_base::Dict{Tuple{MemorySpace,UInt},UInt}
+
     function DataDepsState()
         arg_to_chunk = IdDict{Any,Any}()
         sparse_arg_wrap = IdDict{Any,Any}()
@@ -804,7 +813,8 @@ mutable struct DataDepsState
 
         return new(arg_to_chunk, sparse_arg_wrap, arg_origin, remote_args, remote_arg_to_original, remote_arg_w, ainfo_arg, arg_history, arg_owner, arg_current, arg_overlaps, ainfo_backing_chunk,
                    supports_inplace_cache, ainfo_cache, ainfos_lookup, ainfos_overlaps, ainfos_owner, ainfos_readers,
-                   TaskArgInfo[], DataDepsTaskDependency[], Any[], mem_tracker, pinned_originals)
+                   TaskArgInfo[], DataDepsTaskDependency[], Any[], mem_tracker, pinned_originals,
+                   Dict{Tuple{MemorySpace,UInt},UInt}())
     end
 end
 

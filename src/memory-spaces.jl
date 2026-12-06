@@ -1019,6 +1019,7 @@ end
 #
 # The anchor is the *minimum* address the ainfo references, so all rebased
 # addresses land at or above the synthetic base (within the DRef's slot).
+_ainfo_anchor(a::AliasingWrapper) = _ainfo_anchor(a.inner)
 _ainfo_anchor(a::ContiguousAliasing) = a.span.ptr.addr
 _ainfo_anchor(a::StridedAliasing) = a.base_ptr.addr
 _ainfo_anchor(a::TriangularAliasing) = a.ptr.addr

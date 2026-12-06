@@ -11,9 +11,14 @@ struct RemainderAliasing{S<:MemorySpace} <: AbstractAliasing
     spans::Vector{Tuple{LocalMemorySpan,LocalMemorySpan}}
     ainfos::Vector{AliasingWrapper}
     syncdeps::Set{ThunkSyncdep}
+    # The stable anchors `spans` are expressed against (source, destination).
+    # Remainder analysis runs in stable coordinates so a reallocated slot keeps
+    # its identity; `move!` converts back to live pointers using these.
+    src_base::UInt
+    dst_base::UInt
 end
-RemainderAliasing(space::S, spans::Vector{Tuple{LocalMemorySpan,LocalMemorySpan}}, ainfos::Vector{AliasingWrapper}, syncdeps::Set{ThunkSyncdep}) where S =
-    RemainderAliasing{S}(space, spans, ainfos, syncdeps)
+RemainderAliasing(space::S, spans::Vector{Tuple{LocalMemorySpan,LocalMemorySpan}}, ainfos::Vector{AliasingWrapper}, syncdeps::Set{ThunkSyncdep}, src_base::UInt=UInt(0), dst_base::UInt=UInt(0)) where S =
+    RemainderAliasing{S}(space, spans, ainfos, syncdeps, src_base, dst_base)
 
 memory_spans(ra::RemainderAliasing) = ra.spans
 
@@ -84,6 +89,37 @@ to `arg_w` is the furthest back we need to consider).
 Finally, the tracker is converted into a `MultiRemainderAliasing` object,
 and returned.
 """
+
+# The stable ("original") base for `arg`'s buffer in `space`: whatever anchor it
+# had the first time we looked, kept for the region's lifetime. Remainder
+# analysis runs in these coordinates so that freeing and reallocating a slot --
+# which hands the address straight back out to the next allocation -- cannot
+# make two distinct regions collide, nor one region look like two.
+# N.B. The base is *freshly allocated*, not the first address we happened to
+# observe. Recording the observed anchor inherits the very recycling this is
+# meant to defeat: once a slot is freed, the allocator hands its address to the
+# next allocation, so a later argument can be "first seen" at exactly the
+# address an earlier one has already claimed, and the two collide again. A
+# counter never reissues a value, so distinct arguments are distinct by
+# construction and one argument keeps its identity across reallocation.
+#
+# The range sits above every real heap address (< ~2^48) and below the
+# per-DRef synthetic range at 2^60, so the three never overlap; each argument
+# gets a 2^40-byte slot, far larger than any single allocation.
+const _STABLE_ANCHOR_BASE = UInt(1) << 59
+const _STABLE_ANCHOR_STRIDE = UInt(1) << 40
+function stable_anchor!(state::DataDepsState, space::MemorySpace, arg, cur::UInt)
+    return get!(state.stable_base, (space, objectid(arg))) do
+        _STABLE_ANCHOR_BASE + UInt(length(state.stable_base)) * _STABLE_ANCHOR_STRIDE
+    end
+end
+
+# Re-express `spans` (built against `cur` anchor) in stable coordinates.
+function _to_stable(spans::Vector{LocalMemorySpan}, cur::UInt, stable::UInt)
+    cur == stable && return spans
+    return [LocalMemorySpan(sp.ptr - cur + stable, sp.len) for sp in spans]
+end
+
 function compute_remainder_for_arg!(state::DataDepsState,
                                     target_space::MemorySpace,
                                     arg_w::ArgumentWrapper,
@@ -151,8 +187,9 @@ function compute_remainder_for_arg!(state::DataDepsState,
     target_ainfos = Vector{Vector{LocalMemorySpan}}()
     for space in spaces
         target_space_ainfo = aliasing!(state, space, arg_w)
-        spans = memory_spans(target_space_ainfo)
-        push!(target_ainfos, LocalMemorySpan.(spans))
+        spans = LocalMemorySpan.(memory_spans(target_space_ainfo))
+        cur = UInt(_ainfo_anchor(target_space_ainfo))
+        push!(target_ainfos, _to_stable(spans, cur, stable_anchor!(state, space, arg_w.arg, cur)))
     end
     nspans = length(first(target_ainfos))
     @assert all(a->length(a) == nspans, target_ainfos) "Aliasing info for $(typeof(arg_w.arg))[$(arg_w.dep_mod)] has different number of spans in different memory spaces"
@@ -226,8 +263,9 @@ function compute_remainder_for_arg!(state::DataDepsState,
         other_ainfos = Vector{Vector{LocalMemorySpan}}()
         for space in spaces
             other_space_ainfo = aliasing!(state, space, other_arg_w)
-            spans = memory_spans(other_space_ainfo)
-            push!(other_ainfos, LocalMemorySpan.(spans))
+            spans = LocalMemorySpan.(memory_spans(other_space_ainfo))
+            cur = UInt(_ainfo_anchor(other_space_ainfo))
+            push!(other_ainfos, _to_stable(spans, cur, stable_anchor!(state, space, other_arg_w.arg, cur)))
         end
         nspans = length(first(other_ainfos))
         other_many_spans = [ManyMemorySpan{N}(ntuple(i -> other_ainfos[i][j], N)) for j in 1:nspans]
@@ -285,7 +323,9 @@ function compute_remainder_for_arg!(state::DataDepsState,
         if haskey(tracker, space)
             spans, ainfos, syncdeps = tracker[space]
             if !isempty(spans)
-                push!(mra.remainders, RemainderAliasing(space, spans, ainfos, syncdeps))
+                src_base = get(state.stable_base, (space, objectid(arg_w.arg)), UInt(0))
+                dst_base = get(state.stable_base, (target_space, objectid(arg_w.arg)), UInt(0))
+                push!(mra.remainders, RemainderAliasing(space, spans, ainfos, syncdeps, src_base, dst_base))
             end
         end
     end
@@ -569,6 +609,14 @@ function _synthetic_span_shift(c::Chunk, raw)
     # Unsigned wraparound is intended: the shift is added back modulo 2^64.
     return base - _synthetic_base(c.handle)
 end
+
+# Shift from a remainder's stable coordinates back onto the live buffer. A zero
+# stable base means the spans were never rebased (no entry recorded), so the
+# existing synthetic translation applies instead.
+function _stable_span_shift(stable::UInt, c::Chunk, raw)
+    stable == 0 && return _synthetic_span_shift(c, raw)
+    return UInt(pointer(reshape(storage_array(raw), :))) - stable
+end
 _shift_span(span::LocalMemorySpan, shift::UInt) =
     shift == 0 ? span : LocalMemorySpan(span.ptr + shift, span.len)
 
@@ -580,8 +628,8 @@ function move!(dep_mod::RemainderAliasing{S}, to_space::MemorySpace, from_space:
         to_s = storage_array(unwrap(to))
         with_context!(from_space)
         with_context!(to_space)
-        from_shift = _synthetic_span_shift(from, from_s)
-        to_shift = _synthetic_span_shift(to, to_s)
+        from_shift = _stable_span_shift(dep_mod.src_base, from, from_s)
+        to_shift = _stable_span_shift(dep_mod.dst_base, to, to_s)
         multi_span_copy!(to_s, from_s,
                          [(_shift_span(p[1], from_shift), _shift_span(p[2], to_shift))
                           for p in dep_mod.spans])
@@ -609,7 +657,7 @@ function move!(dep_mod::RemainderAliasing{S}, to_space::MemorySpace, from_space:
         GC.@preserve copies from_raw begin
             # Lazily view the source (first) span of each pair — avoid
             # materializing a whole second span vector for large span sets
-            from_shift = _synthetic_span_shift(from, from_raw)
+            from_shift = _stable_span_shift(dep_mod.src_base, from, from_raw)
             multi_span_gather!(copies, from_raw,
                                Iterators.map(p -> _shift_span(first(p), from_shift), dep_mod.spans))
         end
@@ -624,7 +672,7 @@ function move!(dep_mod::RemainderAliasing{S}, to_space::MemorySpace, from_space:
     # `to_raw` on the scatter side.
     GC.@preserve copies to_raw begin
         # Lazily view the dest (last) span of each pair (see gather above)
-        to_shift = _synthetic_span_shift(to, to_raw)
+        to_shift = _stable_span_shift(dep_mod.dst_base, to, to_raw)
         multi_span_scatter!(to_raw, copies,
                             Iterators.map(p -> _shift_span(last(p), to_shift), dep_mod.spans))
     end
